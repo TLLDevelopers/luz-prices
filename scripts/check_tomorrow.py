@@ -10,7 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 DEADLINE_HOUR = 16  # hora local: la subasta se publica ~12:45
-TZS = {"DE": "Europe/Berlin", "AT": "Europe/Vienna", "NL": "Europe/Amsterdam"}
+TZS = {"DE": "Europe/Berlin", "AT": "Europe/Vienna", "NL": "Europe/Amsterdam", "PL": "Europe/Warsaw"}
 
 
 def problems_for(status: dict, now=None) -> list:

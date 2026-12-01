@@ -42,6 +42,14 @@ class FetchTests(unittest.TestCase):
             self.assertTrue(idx["tomorrow_available"])
             self.assertEqual(idx["status"], "ok")
 
+    def test_poland_zone_is_configured(self):
+        self.assertIn("PL", fp.ZONES)
+        self.assertEqual(fp.ZONES["PL"]["tz"], "Europe/Warsaw")
+        with tempfile.TemporaryDirectory() as d:
+            idx = fp.update_zone("PL", Path(d), NOW, fetcher=lambda *a: raw())
+            self.assertTrue((Path(d) / "v1/PL/2026-11-24.json").exists())
+            self.assertEqual(idx["status"], "ok")
+
     def test_failure_keeps_last_valid_and_marks_age(self):
         with tempfile.TemporaryDirectory() as d:
             fp.update_zone("AT", Path(d), NOW, fetcher=lambda *a: raw())

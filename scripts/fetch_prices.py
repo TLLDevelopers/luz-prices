@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Descarga los precios day-ahead de Energy-Charts (DE-LU, AT, NL) y los guarda
+"""Descarga los precios day-ahead de Energy-Charts (DE-LU, AT, NL, PL) y los guarda
 como JSON estatico versionado en site/v1/.
 
 Respeta el limite de 2 peticiones por minuto de la API: una peticion por zona,
@@ -30,6 +30,7 @@ ZONES = {
     "DE": {"bzn": "DE-LU", "tz": "Europe/Berlin"},
     "AT": {"bzn": "AT", "tz": "Europe/Vienna"},
     "NL": {"bzn": "NL", "tz": "Europe/Amsterdam"},
+    "PL": {"bzn": "PL", "tz": "Europe/Warsaw"},
 }
 KEEP_DAYS = 40
 PAUSE = 35  # s entre peticiones (limite 2/min)
