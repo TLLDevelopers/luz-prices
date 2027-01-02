@@ -1,9 +1,12 @@
+import contextlib
+import io
 import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import check_tomorrow  # noqa: E402
@@ -32,44 +35,6 @@ class FetchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fp.validate({})
 
-    def test_writes_day_and_index(self):
-        with tempfile.TemporaryDirectory() as d:
-            idx = fp.update_zone("DE", Path(d), NOW, fetcher=lambda *a: raw())
-            doc = json.loads((Path(d) / "v1/DE/2026-11-24.json").read_text())
-            self.assertEqual(doc["slots"], 96)
-            self.assertEqual(doc["license"]["url"], "https://creativecommons.org/licenses/by/4.0/")
-            self.assertEqual(doc["resolution_minutes"], 15)
-            self.assertTrue(idx["tomorrow_available"])
-            self.assertEqual(idx["status"], "ok")
-
-    def test_poland_zone_is_configured(self):
-        self.assertIn("PL", fp.ZONES)
-        self.assertEqual(fp.ZONES["PL"]["tz"], "Europe/Warsaw")
-        with tempfile.TemporaryDirectory() as d:
-            idx = fp.update_zone("PL", Path(d), NOW, fetcher=lambda *a: raw())
-            self.assertTrue((Path(d) / "v1/PL/2026-11-24.json").exists())
-            self.assertEqual(idx["status"], "ok")
-
-    def test_failure_keeps_last_valid_and_marks_age(self):
-        with tempfile.TemporaryDirectory() as d:
-            fp.update_zone("AT", Path(d), NOW, fetcher=lambda *a: raw())
-
-            def boom(*a):
-                raise RuntimeError("down")
-            later = datetime(2026, 11, 25, 13, 0, tzinfo=timezone.utc)
-            idx = fp.update_zone("AT", Path(d), later, fetcher=boom)
-            self.assertTrue((Path(d) / "v1/AT/2026-11-24.json").exists())
-            self.assertEqual(idx["status"], "stale")
-            self.assertGreater(idx["age_hours"], 40)
-            self.assertIn("down", idx["last_error"])
-
-    def test_no_downgrade_of_complete_day(self):
-        with tempfile.TemporaryDirectory() as d:
-            fp.update_zone("NL", Path(d), NOW, fetcher=lambda *a: raw(96))
-            fp.update_zone("NL", Path(d), NOW, fetcher=lambda *a: raw(40))
-            doc = json.loads((Path(d) / "v1/NL/2026-11-24.json").read_text())
-            self.assertEqual(doc["slots"], 96)
-
     def test_alert_when_tomorrow_missing_after_deadline(self):
         st = {"zones": {"DE": {"status": "ok", "age_hours": 1, "last_error": None,
                                "tomorrow_available": False, "last_data_date": "2026-11-23"}}}
@@ -92,76 +57,210 @@ class Clock:
         self.t += s
 
 
-class DownloadTests(unittest.TestCase):
-    CODES = {cfg["bzn"]: code for code, cfg in fp.ZONES.items()}
+CODES = {cfg["bzn"]: code for code, cfg in fp.ZONES.items()}
+TODAY = date(2026, 11, 23)  # NOW = 14:00 en las cuatro zonas
+TOMORROW = date(2026, 11, 24)
+BERLIN = ZoneInfo("Europe/Berlin")
 
-    def run_download(self, root, fail=lambda code, n: None, cost=1.0):
+
+def day_raw(day, n=None, tz=BERLIN):
+    start = int(datetime.combine(day, time(), tz).timestamp())
+    return raw(fp.expected_slots(day, tz, 15) if n is None else n, start)
+
+
+def fill(root, codes=tuple(fp.ZONES), skip=(), first=0, last=1):
+    """Guarda como completos los dias TODAY+first-40 .. TODAY+last."""
+    for code in codes:
+        tz = ZoneInfo(fp.ZONES[code]["tz"])
+        for n in range(-40 + first, last + 1):
+            day = TODAY + timedelta(days=n)
+            if (code, day) in skip:
+                continue
+            fp.write_json(root / "v1" / code / f"{day}.json",
+                          {"slots": fp.expected_slots(day, tz, 15), "resolution_minutes": 15})
+
+
+class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def run_download(self, now=NOW, fail=lambda code, day, n: None, cost=1.0, answer=None, smard=None):
         clock, calls = Clock(), []
 
         def fetcher(bzn, start, end):
-            code = self.CODES[bzn]
-            n = sum(c[0] == code for c in calls)
+            self.assertEqual(start, end)  # un dia por peticion
+            code = CODES[bzn]
+            n = sum((c[0], c[1]) == (code, start) for c in calls)
             begin = clock.t
             clock.t += cost
-            calls.append((code, begin, clock.t, start))
-            err = fail(code, n)
+            calls.append((code, start, begin, clock.t))
+            err = fail(code, start, n)
             if err:
                 raise err
-            return raw()
+            return day_raw(start) if answer is None else answer(code, start)
 
-        zones = fp.download(root, NOW, fetcher=fetcher, clock=clock, sleep=clock.sleep)
+        def no_smard(url):
+            raise TimeoutError("sin SMARD")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            zones = fp.download(self.root, now, fetcher=fetcher, clock=clock, sleep=clock.sleep,
+                                smard=smard or no_smard)
+        self.log = out.getvalue().splitlines()
         return zones, calls, clock
 
     def assert_spaced(self, calls, gap=fp.PAUSE):
         for prev, cur in zip(calls, calls[1:]):
-            self.assertGreaterEqual(cur[1] - prev[2], gap)
+            self.assertGreaterEqual(cur[2] - prev[3], gap)
 
-    def seed(self, root, code, last, fetched):
-        fp.write_json(root / "v1" / code / "index.json", {"last_data_date": last, "fetched_at": fetched})
+    def test_writes_day_and_index(self):
+        fill(self.root, skip={("DE", TOMORROW)})
+        zones, calls, _ = self.run_download()
+        self.assertEqual([c[:2] for c in calls], [("DE", TOMORROW)])
+        doc = json.loads((self.root / "v1/DE/2026-11-24.json").read_text())
+        self.assertEqual(doc["slots"], 96)
+        self.assertEqual(doc["license"]["url"], "https://creativecommons.org/licenses/by/4.0/")
+        self.assertTrue(zones["DE"]["tomorrow_available"])
+        self.assertEqual(zones["DE"]["status"], "ok")
+        self.assertEqual(self.log, ["REQ zone=DE day=2026-11-24 code=200 secs=1.0"])
 
-    def test_retries_only_failed_zones_after_first_pass(self):
-        with tempfile.TemporaryDirectory() as d:
-            fail = lambda code, n: RuntimeError("504") if code in ("AT", "NL") and n == 0 else None
-            zones, calls, _ = self.run_download(Path(d), fail)
-            self.assertEqual([c[0] for c in calls], ["DE", "AT", "NL", "PL", "AT", "NL"])
-            self.assertTrue(all(z["last_error"] is None for z in zones.values()))
-            self.assert_spaced(calls)
+    def test_priority_today_then_tomorrow_then_newest_gaps(self):
+        gap_new, gap_old = TODAY - timedelta(days=2), TODAY - timedelta(days=20)
+        fill(self.root, skip={("DE", TODAY), ("NL", TODAY), ("AT", TOMORROW),
+                              ("PL", gap_old), ("DE", gap_new)})
+        _, calls, _ = self.run_download()
+        self.assertEqual([c[:2] for c in calls], [
+            ("DE", TODAY), ("NL", TODAY), ("AT", TOMORROW), ("DE", gap_new), ("PL", gap_old)])
+        self.assert_spaced(calls)
 
-    def test_oldest_data_goes_first_in_both_passes(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            self.seed(root, "DE", "2026-11-23", "2026-11-23T10:00:00Z")
-            self.seed(root, "AT", "2026-11-23", "2026-11-23T09:00:00Z")
-            self.seed(root, "NL", "2026-11-19", "2026-11-18T10:00:00Z")
-            self.seed(root, "PL", "2026-11-21", "2026-11-21T10:00:00Z")
-            fail = lambda code, n: RuntimeError("504") if n == 0 else None
-            _, calls, _ = self.run_download(root, fail)
-            self.assertEqual([c[0] for c in calls], ["NL", "PL", "AT", "DE"] * 2)
+    def test_tomorrow_only_after_publication_time(self):
+        fill(self.root, last=0)
+        _, calls, _ = self.run_download(now=datetime(2026, 11, 23, 11, 44, tzinfo=timezone.utc))
+        self.assertEqual(calls, [])
+        _, calls, _ = self.run_download(now=datetime(2026, 11, 23, 11, 45, tzinfo=timezone.utc))
+        self.assertEqual({c[:2] for c in calls}, {(z, TOMORROW) for z in fp.ZONES})
 
-    def test_budget_limits_retries(self):
-        with tempfile.TemporaryDirectory() as d:
-            fail = lambda code, n: RuntimeError("timeout")
-            zones, calls, clock = self.run_download(Path(d), fail, cost=fp.TIMEOUT)
-            self.assertEqual({c[0] for c in calls}, set(fp.ZONES))
-            self.assertGreater(len(calls), len(fp.ZONES))
-            self.assertLessEqual(clock.t, fp.BUDGET)
-            self.assertEqual(set(zones), set(fp.ZONES))
-            self.assert_spaced(calls)
+    def test_dst_days_need_92_and_100_slots(self):
+        self.assertEqual(fp.expected_slots(date(2027, 3, 28), BERLIN, 15), 92)
+        self.assertEqual(fp.expected_slots(date(2026, 10, 25), BERLIN, 15), 100)
+        path = self.root / "d.json"
+        fp.write_json(path, {"slots": 92, "resolution_minutes": 15})
+        self.assertTrue(fp.is_complete(path, date(2027, 3, 28), BERLIN))
+        self.assertFalse(fp.is_complete(path, date(2026, 10, 25), BERLIN))
+
+    def test_incomplete_day_is_requested_again_and_never_downgraded(self):
+        fill(self.root, skip={("NL", TODAY)})
+        self.run_download(answer=lambda c, d: day_raw(d, 40))
+        _, calls, _ = self.run_download(answer=lambda c, d: day_raw(d, 20))
+        self.assertEqual([c[:2] for c in calls], [("NL", TODAY)])
+        self.assertEqual(json.loads((self.root / "v1/NL/2026-11-23.json").read_text())["slots"], 40)
+
+    def test_retries_at_the_end_and_keeps_good_days(self):
+        fill(self.root, skip={("AT", TODAY), ("AT", TOMORROW), ("NL", TODAY)})
+        fail = lambda c, d, n: fp.FetchError("504", 504) if (c, d) == ("AT", TOMORROW) else None
+        zones, calls, clock = self.run_download(fail=fail, cost=30)
+        self.assertEqual([c[:2] for c in calls[:4]], [
+            ("AT", TODAY), ("NL", TODAY), ("AT", TOMORROW), ("AT", TOMORROW)])
+        self.assertTrue((self.root / "v1/AT/2026-11-23.json").exists())
+        self.assertEqual(zones["AT"]["status"], "ok")
+        self.assertEqual(zones["AT"]["fetched_at"], "2026-11-23T13:00:00Z")
+        self.assertIn("504", zones["AT"]["last_error"])
+        self.assertIsNone(zones["NL"]["last_error"])
+        self.assertLessEqual(clock.t, fp.BUDGET)
+        self.assert_spaced(calls)
+        self.assertIn("code=504 secs=30.0", self.log[2])
+
+    def test_budget_limits_requests(self):
+        zones, calls, clock = self.run_download(
+            fail=lambda c, d, n: fp.FetchError("slow", "TimeoutError"), cost=fp.TIMEOUT)
+        self.assertEqual({c[:2] for c in calls[:4]}, {(z, TODAY) for z in fp.ZONES})
+        self.assertLessEqual(clock.t, fp.BUDGET)
+        self.assertEqual({z["status"] for z in zones.values()}, {"stale"})
+        self.assert_spaced(calls)
 
     def test_rate_limit_waits_longer(self):
-        with tempfile.TemporaryDirectory() as d:
-            fail = lambda code, n: fp.RateLimited("429", 90) if code == "DE" and n == 0 else None
-            _, calls, _ = self.run_download(Path(d), fail)
-            self.assertGreaterEqual(calls[1][1] - calls[0][2], 90)
+        fill(self.root, skip={("DE", TODAY)})
+        _, calls, _ = self.run_download(fail=lambda c, d, n: fp.RateLimited("429", 90) if n == 0 else None)
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(calls[1][2] - calls[0][3], 90)
 
-    def test_asks_from_last_saved_day_after_long_outage(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            for day in range(10, 15):
-                fp.write_json(root / "v1/DE" / f"2026-11-{day}.json", {})
-            _, calls, _ = self.run_download(root)
-            start = next(c[3] for c in calls if c[0] == "DE")
-            self.assertEqual(start.isoformat(), "2026-11-14")
+    def test_nothing_missing_stays_ok_without_requests(self):
+        fill(self.root)
+        fp.write_json(self.root / "v1/DE/index.json",
+                      {"fetched_at": "2026-11-21T13:00:00Z", "last_error": "old"})
+        zones, calls, _ = self.run_download()
+        self.assertEqual(calls, [])
+        self.assertEqual(zones["DE"]["status"], "ok")
+        self.assertEqual(zones["DE"]["fetched_at"], "2026-11-21T13:00:00Z")
+        self.assertEqual(zones["DE"]["age_hours"], 48)
+        self.assertIsNone(zones["DE"]["last_error"])
+
+    def test_missing_today_is_stale(self):
+        fill(self.root, skip={("PL", TODAY)})
+        zones, _, _ = self.run_download(answer=lambda c, d: {})
+        self.assertEqual(zones["PL"]["status"], "stale")
+        self.assertIn("no content", zones["PL"]["last_error"])
+        self.assertIn("code=404", self.log[0])
+
+    def test_invalid_answer_is_not_retried(self):
+        fill(self.root, skip={("PL", TODAY)})
+        _, calls, _ = self.run_download(answer=lambda c, d: raw(lic="private"))
+        self.assertEqual(len(calls), 1)
+
+    def smard_stub(self, day, slots=None, price=5.0):
+        """SMARD simulado con una sola semana que contiene `day`."""
+        monday = day - timedelta(days=day.weekday())
+        week = int(datetime.combine(monday, time(), BERLIN).timestamp())
+        first = int(datetime.combine(day, time(), BERLIN).timestamp())
+        n = fp.expected_slots(day, BERLIN, 15) if slots is None else slots
+        self.urls = []
+
+        def get(url):
+            self.urls.append(url)
+            if "index_" in url:
+                return {"timestamps": [(week - 7 * 86400) * 1000, week * 1000]}
+            return {"series": [[(first + 900 * i) * 1000, price] for i in range(n)]}
+        return get
+
+    def down(self, c, d, n):
+        return fp.FetchError("504", 504)
+
+    def test_smard_fills_what_energy_charts_could_not(self):
+        fill(self.root, skip={("NL", TODAY)})
+        zones, _, _ = self.run_download(fail=self.down, smard=self.smard_stub(TODAY))
+        doc = json.loads((self.root / "v1/NL/2026-11-23.json").read_text())
+        self.assertEqual(doc["source"], fp.SMARD_SOURCE)
+        self.assertEqual(set(doc["source"]), set(fp.SOURCE))
+        self.assertEqual((doc["slots"], doc["resolution_minutes"]), (96, 15))
+        self.assertEqual(zones["NL"]["status"], "ok")
+        self.assertEqual(zones["NL"]["fetched_at"], "2026-11-23T13:00:00Z")
+        self.assertIsNone(zones["NL"]["last_error"])
+        self.assertIn("SMARD OK zone=NL day=2026-11-23", self.log)
+        self.assertTrue(all("/256/DE/" in u for u in self.urls))
+        self.assertEqual(len(self.urls), 2)
+
+    def test_smard_not_called_when_nothing_is_missing(self):
+        fill(self.root, skip={("NL", TODAY)})
+        stub = self.smard_stub(TODAY)
+        self.run_download(smard=stub)
+        self.assertEqual(self.urls, [])
+
+    def test_smard_incomplete_or_invalid_day_is_not_saved(self):
+        for stub in (self.smard_stub(TODAY, slots=95), self.smard_stub(TODAY, price=99999)):
+            fill(self.root, skip={("NL", TODAY)})
+            zones, _, _ = self.run_download(fail=self.down, smard=stub)
+            self.assertFalse((self.root / "v1/NL/2026-11-23.json").exists())
+            self.assertEqual(zones["NL"]["status"], "stale")
+            self.assertIn("504", zones["NL"]["last_error"])
+
+    def test_smard_failure_never_breaks_the_download(self):
+        fill(self.root, skip={("NL", TODAY), ("PL", TODAY)})
+        for bad in (lambda url: {"nada": 1}, lambda url: None):
+            zones, _, _ = self.run_download(fail=self.down, smard=bad)
+            self.assertEqual({zones["NL"]["status"], zones["PL"]["status"]}, {"stale"})
+            self.assertTrue(any("SMARD fallo zone=PL" in line for line in self.log))
 
     def test_fetch_is_a_single_attempt_with_long_timeout(self):
         seen = []
@@ -170,8 +269,8 @@ class DownloadTests(unittest.TestCase):
             seen.append(timeout)
             raise TimeoutError("slow")
 
-        with self.assertRaises(RuntimeError):
-            fp.fetch("NL", NOW.date(), NOW.date(), opener=opener)
+        with self.assertRaises(fp.FetchError):
+            fp.fetch("NL", TODAY, TODAY, opener=opener)
         self.assertEqual(seen, [45])
 
 
