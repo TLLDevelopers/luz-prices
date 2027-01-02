@@ -165,7 +165,7 @@ class DownloadTests(unittest.TestCase):
             ("AT", TODAY), ("NL", TODAY), ("AT", TOMORROW), ("AT", TOMORROW)])
         self.assertTrue((self.root / "v1/AT/2026-11-23.json").exists())
         self.assertEqual(zones["AT"]["status"], "ok")
-        self.assertEqual(zones["AT"]["fetched_at"], "2026-11-23T13:00:00Z")
+        self.assertIsNone(zones["AT"].get("fetched_at"))  # manana fallo
         self.assertIn("504", zones["AT"]["last_error"])
         self.assertIsNone(zones["NL"]["last_error"])
         self.assertLessEqual(clock.t, fp.BUDGET)
@@ -193,9 +193,39 @@ class DownloadTests(unittest.TestCase):
         zones, calls, _ = self.run_download()
         self.assertEqual(calls, [])
         self.assertEqual(zones["DE"]["status"], "ok")
-        self.assertEqual(zones["DE"]["fetched_at"], "2026-11-21T13:00:00Z")
-        self.assertEqual(zones["DE"]["age_hours"], 48)
+        self.assertEqual(zones["DE"]["fetched_at"], "2026-11-23T13:00:00Z")
+        self.assertEqual(zones["DE"]["age_hours"], 0)
         self.assertIsNone(zones["DE"]["last_error"])
+
+    OLD = "2026-11-22T13:00:00Z"
+
+    def run_freshness(self, missing, fail=lambda c, d, n: None, **kw):
+        fill(self.root, skip={("DE", d) for d in missing}, **kw.pop("fill", {}))
+        fp.write_json(self.root / "v1/DE/index.json", {"fetched_at": self.OLD})
+        return self.run_download(fail=fail, **kw)[0]["DE"]["fetched_at"]
+
+    def test_fetched_at_advances_when_today_or_tomorrow_arrive(self):
+        self.assertEqual(self.run_freshness([TODAY, TOMORROW]), "2026-11-23T13:00:00Z")
+
+    def test_fetched_at_advances_when_nothing_expected_is_missing(self):
+        gap = TODAY - timedelta(days=3)
+        down = lambda c, d, n: fp.FetchError("504", 504)
+        self.assertEqual(self.run_freshness([gap], fail=down), "2026-11-23T13:00:00Z")
+        # antes de las 12:45 manana todavia no se espera
+        early = datetime(2026, 11, 23, 9, 0, tzinfo=timezone.utc)
+        self.assertEqual(self.run_freshness([TOMORROW], now=early, fill={"last": 0}), "2026-11-23T09:00:00Z")
+
+    def test_fetched_at_stays_when_expected_day_fails_even_if_gaps_are_filled(self):
+        gap = TODAY - timedelta(days=3)
+        for day in (TOMORROW, TODAY):
+            fail = lambda c, d, n, day=day: fp.FetchError("504", 504) if d == day else None
+            for d in (gap, day):
+                (self.root / "v1/DE" / f"{d}.json").unlink(missing_ok=True)
+            self.assertEqual(self.run_freshness([gap, day], fail=fail), self.OLD)
+            self.assertTrue((self.root / "v1/DE" / f"{gap}.json").exists())
+
+    def test_fetched_at_advances_when_source_answers_that_tomorrow_is_not_out(self):
+        self.assertEqual(self.run_freshness([TOMORROW], answer=lambda c, d: {}), "2026-11-23T13:00:00Z")
 
     def test_missing_today_is_stale(self):
         fill(self.root, skip={("PL", TODAY)})

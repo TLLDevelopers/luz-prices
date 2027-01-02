@@ -187,16 +187,20 @@ def oldest_first(codes, root: Path) -> list:
     return sorted(codes, key=key)
 
 
+def expected_days(code: str, now: datetime) -> list:
+    """Hoy y, desde la hora de publicacion, manana: lo que ya deberia estar."""
+    local = now.astimezone(ZoneInfo(ZONES[code]["tz"]))
+    today = local.date()
+    return [today, today + timedelta(days=1)] if local.time() >= PUBLISHED_AT else [today]
+
+
 def plan(root: Path, now: datetime) -> list:
     """Cola de (zona, dia) pendientes: hoy, manana y huecos recientes primero."""
     queue = []
     for rank, code in enumerate(oldest_first(ZONES, root)):
         tz = ZoneInfo(ZONES[code]["tz"])
-        local = now.astimezone(tz)
-        today = local.date()
-        days = [today - timedelta(days=n) for n in range(KEEP_DAYS + 1)]
-        if local.time() >= PUBLISHED_AT:
-            days.append(today + timedelta(days=1))
+        today = now.astimezone(tz).date()
+        days = [today - timedelta(days=n) for n in range(1, KEEP_DAYS + 1)] + expected_days(code, now)
         for day in days:
             if is_complete(root / "v1" / code / f"{day}.json", day, tz):
                 continue
@@ -328,7 +332,8 @@ def smard_fill(root: Path, now: datetime, get=http_json, clock=time.monotonic, s
     return done
 
 
-def write_index(code: str, root: Path, now: datetime, fetched: bool, errors: dict, pending: bool) -> dict:
+def write_index(code: str, root: Path, now: datetime, fetched: bool, errors: dict, pending: bool,
+                fresh: bool) -> dict:
     cfg = ZONES[code]
     tz = ZoneInfo(cfg["tz"])
     zdir = root / "v1" / code
@@ -341,8 +346,10 @@ def write_index(code: str, root: Path, now: datetime, fetched: bool, errors: dic
     idx = read_json(zdir / "index.json") or {}
     idx.update({"schema_version": SCHEMA, "zone": code, "bidding_zone": cfg["bzn"],
                 "timezone": cfg["tz"], "checked_at": iso(now), "license": LICENSE, "source": SOURCE})
-    if fetched:
-        idx["fetched_at"] = iso(now)  # ultima descarga correcta
+    if fresh:
+        # La app solo usa su respaldo si fetched_at envejece: no avanza si hoy o
+        # manana han fallado, aunque se hayan rellenado huecos antiguos.
+        idx["fetched_at"] = iso(now)
     if errors:
         idx["last_error"] = list(errors.values())[-1]
     elif fetched or not pending:
@@ -372,6 +379,7 @@ def download(root: Path, now: datetime, fetcher=fetch, clock=time.monotonic, sle
     planned = {code for code, _ in queue}
     fetched: set = set()
     errors: dict = {c: {} for c in ZONES}  # zona -> {dia: error sin resolver}
+    answered: set = set()  # (zona, dia) contestados por el origen, con datos o sin ellos
     ready = None  # instante a partir del cual se puede hacer otra peticion
     while queue:
         failed = []
@@ -386,6 +394,7 @@ def download(root: Path, now: datetime, fetcher=fetch, clock=time.monotonic, sle
             ready = clock() + max(PAUSE, res["retry_after"])
             if res["ok"]:
                 fetched.add(code)
+                answered.add((code, day))
             errors[code].pop(day, None)
             if res["error"]:
                 errors[code][day] = res["error"]
@@ -396,7 +405,9 @@ def download(root: Path, now: datetime, fetcher=fetch, clock=time.monotonic, sle
         fetched.add(code)
         for day in days:
             errors[code].pop(day, None)
-    return {c: write_index(c, root, now, c in fetched, errors[c], c in planned) for c in ZONES}
+    fresh = {c: all((c, d) in answered or (root / "v1" / c / f"{d}.json").exists()
+                    for d in expected_days(c, now)) for c in ZONES}
+    return {c: write_index(c, root, now, c in fetched, errors[c], c in planned, fresh[c]) for c in ZONES}
 
 
 def main(root: str = "site") -> int:
