@@ -79,5 +79,101 @@ class FetchTests(unittest.TestCase):
         self.assertFalse(check_tomorrow.problems_for(st, early))
 
 
+class Clock:
+    """Reloj simulado: nada espera de verdad."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class DownloadTests(unittest.TestCase):
+    CODES = {cfg["bzn"]: code for code, cfg in fp.ZONES.items()}
+
+    def run_download(self, root, fail=lambda code, n: None, cost=1.0):
+        clock, calls = Clock(), []
+
+        def fetcher(bzn, start, end):
+            code = self.CODES[bzn]
+            n = sum(c[0] == code for c in calls)
+            begin = clock.t
+            clock.t += cost
+            calls.append((code, begin, clock.t, start))
+            err = fail(code, n)
+            if err:
+                raise err
+            return raw()
+
+        zones = fp.download(root, NOW, fetcher=fetcher, clock=clock, sleep=clock.sleep)
+        return zones, calls, clock
+
+    def assert_spaced(self, calls, gap=fp.PAUSE):
+        for prev, cur in zip(calls, calls[1:]):
+            self.assertGreaterEqual(cur[1] - prev[2], gap)
+
+    def seed(self, root, code, last, fetched):
+        fp.write_json(root / "v1" / code / "index.json", {"last_data_date": last, "fetched_at": fetched})
+
+    def test_retries_only_failed_zones_after_first_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            fail = lambda code, n: RuntimeError("504") if code in ("AT", "NL") and n == 0 else None
+            zones, calls, _ = self.run_download(Path(d), fail)
+            self.assertEqual([c[0] for c in calls], ["DE", "AT", "NL", "PL", "AT", "NL"])
+            self.assertTrue(all(z["last_error"] is None for z in zones.values()))
+            self.assert_spaced(calls)
+
+    def test_oldest_data_goes_first_in_both_passes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.seed(root, "DE", "2026-11-23", "2026-11-23T10:00:00Z")
+            self.seed(root, "AT", "2026-11-23", "2026-11-23T09:00:00Z")
+            self.seed(root, "NL", "2026-11-19", "2026-11-18T10:00:00Z")
+            self.seed(root, "PL", "2026-11-21", "2026-11-21T10:00:00Z")
+            fail = lambda code, n: RuntimeError("504") if n == 0 else None
+            _, calls, _ = self.run_download(root, fail)
+            self.assertEqual([c[0] for c in calls], ["NL", "PL", "AT", "DE"] * 2)
+
+    def test_budget_limits_retries(self):
+        with tempfile.TemporaryDirectory() as d:
+            fail = lambda code, n: RuntimeError("timeout")
+            zones, calls, clock = self.run_download(Path(d), fail, cost=fp.TIMEOUT)
+            self.assertEqual({c[0] for c in calls}, set(fp.ZONES))
+            self.assertGreater(len(calls), len(fp.ZONES))
+            self.assertLessEqual(clock.t, fp.BUDGET)
+            self.assertEqual(set(zones), set(fp.ZONES))
+            self.assert_spaced(calls)
+
+    def test_rate_limit_waits_longer(self):
+        with tempfile.TemporaryDirectory() as d:
+            fail = lambda code, n: fp.RateLimited("429", 90) if code == "DE" and n == 0 else None
+            _, calls, _ = self.run_download(Path(d), fail)
+            self.assertGreaterEqual(calls[1][1] - calls[0][2], 90)
+
+    def test_asks_from_last_saved_day_after_long_outage(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for day in range(10, 15):
+                fp.write_json(root / "v1/DE" / f"2026-11-{day}.json", {})
+            _, calls, _ = self.run_download(root)
+            start = next(c[3] for c in calls if c[0] == "DE")
+            self.assertEqual(start.isoformat(), "2026-11-14")
+
+    def test_fetch_is_a_single_attempt_with_long_timeout(self):
+        seen = []
+
+        def opener(req, timeout):
+            seen.append(timeout)
+            raise TimeoutError("slow")
+
+        with self.assertRaises(RuntimeError):
+            fp.fetch("NL", NOW.date(), NOW.date(), opener=opener)
+        self.assertEqual(seen, [45])
+
+
 if __name__ == "__main__":
     unittest.main()
